@@ -44,6 +44,7 @@ warp-google
 warp-google status    # 查看当前分流模式、出口 IP 与地区状态
 warp-google check     # 立即检测 Google 识别地区与 Gemini 可用性
 warp-google refresh   # 手动刷新 WARP 出口 IP
+warp-google logs      # 查看运行日志与每小时巡检定时器状态
 warp-google uninstall # 彻底卸载并恢复纯净网络
 ```
 

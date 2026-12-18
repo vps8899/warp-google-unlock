@@ -82,7 +82,6 @@ detect_env() {
 }
 
 install_dependencies() {
-    local need_update=0
     local deps=(curl jq tar gzip python3 iproute2)
     local pkgs=()
 
@@ -105,8 +104,39 @@ install_dependencies() {
     if [[ ${#pkgs[@]} -gt 0 ]]; then
         print_info "正在安装基础依赖: ${pkgs[*]} ..."
         [[ "$PKG_MANAGER" == "apt" ]] && $PKG_UPDATE >/dev/null 2>&1
-        $PKG_INSTALL "${pkgs[@]}" >/dev/null 2>&1
+        $PKG_INSTALL "${pkgs[@]}" >/dev/null 2>&1 || true
+
+        # CentOS / Rocky / Alma 若缺少 jq，补充安装 epel-release 后重试
+        if ! command -v jq >/dev/null 2>&1 && [[ "$PKG_MANAGER" != "apt" ]]; then
+            $PKG_INSTALL epel-release >/dev/null 2>&1 || true
+            $PKG_INSTALL jq >/dev/null 2>&1 || true
+        fi
     fi
+
+    local missing=()
+    for req in curl jq python3 tar; do
+        command -v "$req" >/dev/null 2>&1 || missing+=("$req")
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        print_err "关键依赖安装失败: ${missing[*]}，请检查系统软件源后重试！"
+        exit 1
+    fi
+}
+
+# 互斥锁：防止手动安装/刷新与每小时定时巡检同时修改配置或重启服务
+acquire_op_lock() {
+    mkdir -p "$(dirname "$LOCK_FILE")"
+    exec 8>"$LOCK_FILE"
+    if ! flock -w 30 8; then
+        exec 8>&- 2>/dev/null || true
+        print_err "另一个 warp-google 任务正在后台运行，请稍后重试。"
+        return 1
+    fi
+}
+
+release_op_lock() {
+    flock -u 8 2>/dev/null || true
+    exec 8>&- 2>/dev/null || true
 }
 
 generate_random_string() {
@@ -132,32 +162,42 @@ alloc_free_port() {
     echo "$p"
 }
 
-# 实测宿主机公网 IPv4 / IPv6 连通性
+# 实测宿主机物理公网 IPv4 / IPv6 连通性 (严格排除 warp-tun 防止 TUN 模式下误判双栈，同进程缓存避免重复耗时探测)
 detect_vps_stack() {
+    local force=${1:-0}
+    if [[ $force -eq 0 && "${VPS_STACK_DETECTED:-0}" == "1" ]]; then
+        return 0
+    fi
     VPS_HAS_V4="false"
     VPS_HAS_V6="false"
-    local iface_v4="" iface_v6=""
-    local def_if
-    def_if=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
-    [[ -n "$def_if" ]] && iface_v4="--interface $def_if"
+    local has_tun=0
+    ip link show warp-tun >/dev/null 2>&1 && has_tun=1
 
-    if curl -s4 $iface_v4 -m 4 "https://1.1.1.1/cdn-cgi/trace" >/dev/null 2>&1; then
-        VPS_HAS_V4="true"
-    elif curl -s4 -m 4 "https://1.1.1.1/cdn-cgi/trace" >/dev/null 2>&1; then
+    local def_if4 def_if6
+    def_if4=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)!="warp-tun" && $(i+1)!~/^tun/) {print $(i+1); exit}}')
+    def_if6=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)!="warp-tun" && $(i+1)!~/^tun/) {print $(i+1); exit}}')
+
+    if [[ -n "$def_if4" ]]; then
+        if curl -s4 --interface "$def_if4" -m 4 "https://1.1.1.1/cdn-cgi/trace" >/dev/null 2>&1; then
+            VPS_HAS_V4="true"
+        elif [[ $has_tun -eq 0 ]] && curl -s4 -m 4 "https://1.1.1.1/cdn-cgi/trace" >/dev/null 2>&1; then
+            VPS_HAS_V4="true"
+        fi
+    elif [[ $has_tun -eq 0 ]] && curl -s4 -m 4 "https://1.1.1.1/cdn-cgi/trace" >/dev/null 2>&1; then
         VPS_HAS_V4="true"
     fi
 
-    if ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1; then
-        local def_if6
-        def_if6=$(ip -6 route show default 2>/dev/null | awk '{print $5; exit}')
-        [[ -n "$def_if6" ]] && iface_v6="--interface $def_if6"
-        if curl -s6 $iface_v6 -m 4 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1; then
+    if [[ -n "$def_if6" ]]; then
+        if curl -s6 --interface "$def_if6" -m 4 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1; then
             VPS_HAS_V6="true"
-        elif curl -s6 -m 4 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1; then
+        fi
+    elif [[ $has_tun -eq 0 ]] && ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1; then
+        if curl -s6 -m 4 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1; then
             VPS_HAS_V6="true"
         fi
     fi
-    export VPS_HAS_V4 VPS_HAS_V6
+    VPS_STACK_DETECTED=1
+    export VPS_HAS_V4 VPS_HAS_V6 VPS_STACK_DETECTED
 }
 
 # 清理老版本 warp-google.sh (dnsmasq / ipset / iptables / wg-quick warp0) 历史残留
@@ -194,8 +234,11 @@ cleanup_legacy_warp() {
         printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf
     fi
 
-    systemctl stop warp-unlock.service dnsmasq 2>/dev/null || true
+    systemctl stop warp-unlock.service 2>/dev/null || true
     systemctl disable warp-unlock.service 2>/dev/null || true
+    if [[ -f /etc/dnsmasq.d/warp_unlock.conf || -f /etc/dnsmasq.d/warp-google.conf ]]; then
+        systemctl stop dnsmasq 2>/dev/null || true
+    fi
     command -v wg-quick >/dev/null 2>&1 && wg-quick down warp0 2>/dev/null || true
     ip link set dev warp0 down 2>/dev/null || true
     ip link del dev warp0 2>/dev/null || true
@@ -244,6 +287,7 @@ cleanup_legacy_warp() {
 # 安装独立 Sing-box 内核 (与系统中已有任何其他 sing-box 完全隔离)
 install_singbox_core() {
     mkdir -p "$INSTALL_DIR/bin" "$CONF_DIR" "$RULES_DIR"
+    chmod 700 "$CONF_DIR"
     if [[ -x "$SB_BIN" ]] && "$SB_BIN" version >/dev/null 2>&1; then
         return 0
     fi
@@ -525,10 +569,12 @@ get_warp_endpoint_candidates() {
 
 update_warp_conf_fields() {
     local jq_expr=$1
+    shift
     [[ ! -f "$WARP_CONF" ]] && return 1
     local tmp
     tmp=$(mktemp -p "$CONF_DIR")
-    if jq "$jq_expr" "$WARP_CONF" > "$tmp" 2>/dev/null && jq -e . "$tmp" >/dev/null 2>&1; then
+    if jq "$@" "$jq_expr" "$WARP_CONF" > "$tmp" 2>/dev/null && jq -e . "$tmp" >/dev/null 2>&1; then
+        chmod 600 "$tmp"
         mv "$tmp" "$WARP_CONF"
         return 0
     fi
@@ -536,16 +582,16 @@ update_warp_conf_fields() {
     return 1
 }
 
-# 核心通用 Google / Gemini 送中与可用性检测 (可用于直连或指定 socks5 代理)
+# 核心通用 Google / Gemini 送中与可用性检测 (可用于直连或指定 socks5 代理，命中受限区即快速短路)
 probe_google_exit() {
     local proxy_opt=$1 # 例如 "--socks5-hostname 127.0.0.1:40002" 或 "--interface eth0"
     local ua="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
     local trace_resp exit_ip cf_loc warp_flag
     trace_resp=$(curl -sL $proxy_opt -m 8 "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null)
-    exit_ip=$(echo "$trace_resp" | awk -F= '/^ip=/{print $2}' | tr -d '\r')
-    cf_loc=$(echo "$trace_resp" | awk -F= '/^loc=/{print $2}' | tr -d '\r')
-    warp_flag=$(echo "$trace_resp" | awk -F= '/^warp=/{print $2}' | tr -d '\r')
+    exit_ip=$(echo "$trace_resp" | awk -F= '/^ip=/{print $2}' | tr -cd '0-9a-fA-F.:')
+    cf_loc=$(echo "$trace_resp" | awk -F= '/^loc=/{print $2}' | tr -cd 'A-Z')
+    warp_flag=$(echo "$trace_resp" | awk -F= '/^warp=/{print $2}' | tr -cd 'a-z')
 
     PROBE_IP="$exit_ip"
     PROBE_CF_LOC="$cf_loc"
@@ -557,6 +603,7 @@ probe_google_exit() {
         return 2
     fi
 
+    # 1. 最权威快速检查：Google 政策引擎 (policies.google.com/terms)
     local policy_html policy_region="" policy_country_text=""
     policy_html=$(curl -sL $proxy_opt -m 10 -A "$ua" -H "Accept-Language: en-US,en;q=0.9" "https://policies.google.com/terms?hl=en" 2>/dev/null)
     policy_region=$(echo "$policy_html" | grep -oE '"Vcenbf":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4)
@@ -573,16 +620,32 @@ probe_google_exit() {
         *Cuba*) policy_region="CU" ;;
     esac
 
+    # 快速短路：policies.google.com 已明确判为受限区时无需浪费后续 3 次 HTTPS 请求
+    case "$policy_region" in
+        CN|HK|MO|RU|BY|IR|KP|SY|CU)
+            PROBE_REGION="$policy_region"
+            return 1
+            ;;
+    esac
+
     local yt_html yt_region=""
     yt_html=$(curl -sL $proxy_opt -m 10 -A "$ua" -H "Accept-Language: en-US,en;q=0.9" "https://www.youtube.com/" 2>/dev/null)
     yt_region=$(echo "$yt_html" | grep -oE '"countryCode":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4)
 
     PROBE_REGION="${policy_region:-${yt_region:-$cf_loc}}"
 
+    case "$yt_region" in
+        CN|HK|MO|RU|BY|IR|KP|SY|CU)
+            PROBE_REGION="$yt_region"
+            return 1
+            ;;
+    esac
+
     local g_hdr
     g_hdr=$(curl -sI $proxy_opt -m 8 -A "$ua" "https://www.google.com/" 2>/dev/null)
     if echo "$g_hdr" | grep -qiE "google\.cn|sorry/index"; then
         PROBE_REGION="CN"
+        return 1
     fi
 
     local hdr_file body_file meta_out gemini_code eff_url
@@ -628,21 +691,28 @@ check_native_songzhong() {
     fi
 
     print_info "正在探测当前 VPS 原生出口的 Google / Gemini 真实归属..."
+    detect_vps_stack
     local def_if iface_opt="-4"
-    def_if=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
-    [[ -n "$def_if" ]] && iface_opt="-4 --interface $def_if"
+    if [[ "$VPS_HAS_V4" != "true" && "$VPS_HAS_V6" == "true" ]]; then
+        iface_opt="-6"
+        def_if=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)!="warp-tun" && $(i+1)!~/^tun/) {print $(i+1); exit}}')
+        [[ -n "$def_if" ]] && iface_opt="-6 --interface $def_if"
+    else
+        def_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)!="warp-tun" && $(i+1)!~/^tun/) {print $(i+1); exit}}')
+        [[ -n "$def_if" ]] && iface_opt="-4 --interface $def_if"
+    fi
 
     local rc=0
     probe_google_exit "$iface_opt" || rc=$?
     print_sep
-    echo -e "原生出口 IPv4:       ${YELLOW}${PROBE_IP:-未知}${NC}"
-    echo -e "Google 真实判定地区: ${YELLOW}${PROBE_REGION:-未知}${NC}"
+    echo -e "原生出口 IP:         ${YELLOW}${PROBE_IP:-未知}${PLAIN}"
+    echo -e "Google 真实判定地区: ${YELLOW}${PROBE_REGION:-未知}${PLAIN}"
     if [[ $rc -eq 0 ]]; then
-        echo -e "原生解锁状态:        ${GREEN}未送中 (Google / Gemini 正常可用)${NC}"
+        echo -e "原生解锁状态:        ${GREEN}未送中 (Google / Gemini 正常可用)${PLAIN}"
         print_sep
         return 1
     else
-        echo -e "原生解锁状态:        ${RED}已送中或 Gemini 受限 (强烈建议启用 WARP 解锁)${NC}"
+        echo -e "原生解锁状态:        ${RED}已送中或 Gemini 受限 (强烈建议启用 WARP 解锁)${PLAIN}"
         print_sep
         return 0
     fi
@@ -673,7 +743,11 @@ _build_standalone_singbox_config() {
 
     detect_vps_stack
     local direct_strategy="ipv4_only"
-    [[ "$VPS_HAS_V6" == "true" ]] && direct_strategy="prefer_ipv4"
+    if [[ "$VPS_HAS_V4" != "true" && "$VPS_HAS_V6" == "true" ]]; then
+        direct_strategy="ipv6_only"
+    elif [[ "$VPS_HAS_V6" == "true" ]]; then
+        direct_strategy="prefer_ipv4"
+    fi
 
     local local_addrs_json
     if [[ -n "$w_v6" ]]; then
@@ -861,6 +935,7 @@ _build_standalone_singbox_config() {
 
 apply_and_reload_service() {
     mkdir -p "$CONF_DIR"
+    chmod 700 "$CONF_DIR"
     local temp
     temp=$(mktemp -p "$CONF_DIR")
     if ! _build_standalone_singbox_config "$temp" 1; then
@@ -879,9 +954,12 @@ apply_and_reload_service() {
         fi
     fi
 
+    chmod 600 "$temp"
     mv "$temp" "$SB_CONF"
 
-    cat > /etc/systemd/system/warp-unlock.service <<EOF
+    local unit_file="/etc/systemd/system/warp-unlock.service"
+    local desired_unit
+    desired_unit=$(cat <<EOF
 [Unit]
 Description=WARP Google/AI Smart Unlock Service (Sing-box)
 After=network-online.target
@@ -898,9 +976,18 @@ LimitNOFILE=infinity
 [Install]
 WantedBy=multi-user.target
 EOF
+)
 
-    systemctl daemon-reload
-    systemctl enable warp-unlock.service >/dev/null 2>&1
+    local need_daemon_reload=0
+    if [[ ! -f "$unit_file" ]] || [[ "$(cat "$unit_file" 2>/dev/null)" != "$desired_unit" ]]; then
+        printf '%s\n' "$desired_unit" > "$unit_file"
+        need_daemon_reload=1
+    fi
+
+    if [[ $need_daemon_reload -eq 1 ]]; then
+        systemctl daemon-reload
+    fi
+
     systemctl restart warp-unlock.service
     sleep 1
     systemctl is-active warp-unlock.service >/dev/null 2>&1
@@ -924,8 +1011,11 @@ check_warp_health() {
     local rc=0
     probe_google_exit "$proxy" || rc=$?
 
+    local now_ts
+    now_ts=$(date '+%Y-%m-%d %H:%M:%S')
+
     if [[ $rc -eq 2 || ( "$PROBE_WARP" != "on" && "$PROBE_WARP" != "plus" ) ]]; then
-        update_warp_conf_fields ".last_status = \"TUNNEL_DOWN\" | .last_check = \"$(date '+%Y-%m-%d %H:%M:%S')\""
+        update_warp_conf_fields '.last_status = "TUNNEL_DOWN" | .last_check = $ts' --arg ts "$now_ts"
         [[ $quiet -eq 0 ]] && print_err "WARP 隧道连接失败 (warp=$PROBE_WARP)。"
         return 2
     fi
@@ -941,14 +1031,14 @@ check_warp_health() {
         fi
     fi
 
-    local now_ts
-    now_ts=$(date '+%Y-%m-%d %H:%M:%S')
     if [[ $rc -eq 0 ]]; then
-        update_warp_conf_fields ".last_status = \"OK\" | .last_region = \"$PROBE_REGION\" | .last_exit_ip = \"$PROBE_IP\" | .last_check = \"$now_ts\""
+        update_warp_conf_fields '.last_status = "OK" | .last_region = $reg | .last_exit_ip = $ip | .last_check = $ts' \
+            --arg reg "$PROBE_REGION" --arg ip "$PROBE_IP" --arg ts "$now_ts"
         [[ $quiet -eq 0 ]] && print_ok "WARP 状态正常！出口 IP: ${PROBE_IP} | Google 识别地区: ${PROBE_REGION} | Gemini/Antigravity: 可用"
         return 0
     else
-        update_warp_conf_fields ".last_status = \"BLOCKED\" | .last_region = \"$PROBE_REGION\" | .last_exit_ip = \"$PROBE_IP\" | .last_check = \"$now_ts\""
+        update_warp_conf_fields '.last_status = "BLOCKED" | .last_region = $reg | .last_exit_ip = $ip | .last_check = $ts' \
+            --arg reg "$PROBE_REGION" --arg ip "$PROBE_IP" --arg ts "$now_ts"
         [[ $quiet -eq 0 ]] && print_warn "WARP 出口受限/疑似送中！出口 IP: ${PROBE_IP} | Google 识别地区: ${PROBE_REGION} | Gemini可用: $PROBE_GEMINI_OK"
         return 1
     fi
@@ -959,13 +1049,14 @@ apply_and_test_warp_candidate() {
     local ep_port=$2
     local stack=$3
 
-    update_warp_conf_fields ".endpoint_ip = \"$ep_ip\" | .endpoint_port = $ep_port | .stack = \"$stack\""
+    update_warp_conf_fields '.endpoint_ip = $ip | .endpoint_port = $port | .stack = $st' \
+        --arg ip "$ep_ip" --argjson port "$ep_port" --arg st "$stack"
     apply_and_reload_service >/dev/null 2>&1 || return 2
-    sleep 3
+    sleep 2
     local rc=0
     check_warp_health 1 || rc=$?
     if [[ $rc -eq 2 ]]; then
-        sleep 5
+        sleep 4
         rc=0
         check_warp_health 1 || rc=$?
     fi
@@ -981,6 +1072,11 @@ probe_warp_endpoint() {
     print_info "检测入口 ${ep_ip}:${ep_port} (IPv4)..."
     if apply_and_test_warp_candidate "$ep_ip" "$ep_port" "ipv4_only"; then
         v4_ok=1
+    fi
+
+    if [[ $allow_v6 -eq 0 && $v4_ok -eq 1 ]]; then
+        print_info "IPv4 检测通过，已锁定 ipv4_only。"
+        return 0
     fi
 
     if [[ $allow_v6 -eq 1 ]]; then
@@ -1030,9 +1126,38 @@ select_best_warp_config() {
         fi
     fi
 
+    local cand_list=()
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && cand_list+=("$line")
+    done < <(get_warp_endpoint_candidates)
+
+    if [[ $force_rotate -eq 1 && ${#cand_list[@]} -gt 1 ]]; then
+        if command -v shuf >/dev/null 2>&1; then
+            local shuffled=()
+            while IFS= read -r line; do
+                [[ -n "$line" ]] && shuffled+=("$line")
+            done < <(printf '%s\n' "${cand_list[@]}" | shuf)
+            cand_list=("${shuffled[@]}")
+        else
+            # 无 shuf 时从当前入口之后循环切片，避免连续刷新在头两个节点间来回乒乓
+            local cur_idx=-1 idx=0
+            for line in "${cand_list[@]}"; do
+                if [[ "$line" == "${cur_ep_ip}|${cur_ep_port}" ]]; then
+                    cur_idx=$idx
+                    break
+                fi
+                ((idx++))
+            done
+            if [[ $cur_idx -ge 0 ]]; then
+                cand_list=("${cand_list[@]:$((cur_idx + 1))}" "${cand_list[@]:0:$((cur_idx + 1))}")
+            fi
+        fi
+    fi
+
     local tried=0
     local cand ep_ip ep_port
-    while IFS= read -r cand; do
+    for cand in "${cand_list[@]}"; do
         [[ -z "$cand" ]] && continue
         ep_ip="${cand%|*}"
         ep_port="${cand#*|}"
@@ -1050,7 +1175,7 @@ select_best_warp_config() {
         elif [[ $prc -eq 10 && -z "$fallback_v6_ep" ]]; then
             fallback_v6_ep="${ep_ip}|${ep_port}"
         fi
-    done < <(get_warp_endpoint_candidates)
+    done
 
     if [[ -n "$fallback_v6_ep" ]]; then
         ep_ip="${fallback_v6_ep%|*}"
@@ -1072,7 +1197,9 @@ select_best_warp_config() {
         np_v4=$(echo "$new_acct" | jq -r '.v4')
         np_v6=$(echo "$new_acct" | jq -r '.v6')
         np_res=$(echo "$new_acct" | jq -c '.reserved')
-        update_warp_conf_fields ".private_key = \"$np_priv\" | .public_key = \"$np_pub\" | .peer_public_key = \"$np_peer\" | .v4 = \"$np_v4\" | .v6 = \"$np_v6\" | .reserved = $np_res"
+        update_warp_conf_fields '.private_key = $priv | .public_key = $pub | .peer_public_key = $peer | .v4 = $v4 | .v6 = $v6 | .reserved = $res' \
+            --arg priv "$np_priv" --arg pub "$np_pub" --arg peer "$np_peer" \
+            --arg v4 "$np_v4" --arg v6 "$np_v6" --argjson res "$np_res"
         sleep 4
 
         local new_v6_ok=0
@@ -1080,7 +1207,7 @@ select_best_warp_config() {
         local new_fallback_v6=""
 
         local retry_ep=0
-        while IFS= read -r cand; do
+        for cand in "${cand_list[@]}"; do
             [[ -z "$cand" ]] && continue
             ((retry_ep++))
             [[ $retry_ep -gt 2 ]] && break
@@ -1093,7 +1220,7 @@ select_best_warp_config() {
             elif [[ $prc -eq 10 && -z "$new_fallback_v6" ]]; then
                 new_fallback_v6="${ep_ip}|${ep_port}"
             fi
-        done < <(get_warp_endpoint_candidates)
+        done
 
         if [[ -n "$new_fallback_v6" ]]; then
             ep_ip="${new_fallback_v6%|*}"
@@ -1107,7 +1234,8 @@ select_best_warp_config() {
     local rc=0
     check_warp_health 1 || rc=$?
     if [[ $rc -eq 2 ]]; then
-        echo "$backup_conf" > "$WARP_CONF"
+        printf '%s\n' "$backup_conf" > "$WARP_CONF"
+        chmod 600 "$WARP_CONF"
         apply_and_reload_service >/dev/null 2>&1 || true
         sleep 4
         check_warp_health 1 >/dev/null 2>&1 || true
@@ -1193,11 +1321,15 @@ setup_and_enable_warp() {
     print_sep
     detect_env
     install_dependencies
+    acquire_op_lock || return 1
     cleanup_legacy_warp
-    install_singbox_core || return 1
+    if ! install_singbox_core; then
+        release_op_lock
+        return 1
+    fi
     persist_self_script
 
-    detect_vps_stack
+    detect_vps_stack 1
     print_info "VPS 网络栈检测: IPv4=${VPS_HAS_V4}, IPv6=${VPS_HAS_V6}"
 
     # 选择运行模式
@@ -1243,12 +1375,16 @@ setup_and_enable_warp() {
         test_port=$(alloc_free_port $((http_port + 1)))
     fi
 
+    mkdir -p "$CONF_DIR"
+    chmod 700 "$CONF_DIR"
+
     if [[ ! -f "$WARP_CONF" ]] || ! jq -e '.private_key and .v4' "$WARP_CONF" >/dev/null 2>&1; then
         print_info "正在向 Cloudflare 免费申请 WARP 设备凭证..."
         local acct
         acct=$(register_warp_account)
         if [[ -z "$acct" ]]; then
             print_err "申请 WARP 凭证失败，请检查 VPS 能否访问 api.cloudflareclient.com。"
+            release_op_lock
             return 1
         fi
         local default_ep="162.159.192.1"
@@ -1277,10 +1413,13 @@ setup_and_enable_warp() {
                 last_exit_ip: "",
                 last_check: ""
             }' > "$WARP_CONF"
+        chmod 600 "$WARP_CONF"
         print_ok "WARP 设备凭证申请成功！等待 Cloudflare 边缘同步密钥 (5 秒)..."
         sleep 5
     else
-        update_warp_conf_fields ".mode = \"$mode\" | .include_ai = $include_ai | .socks_port = $socks_port | .http_port = $http_port | .test_port = $test_port"
+        update_warp_conf_fields '.mode = $mode | .include_ai = $inc_ai | .socks_port = $sp | .http_port = $hp | .test_port = $tp' \
+            --arg mode "$mode" --argjson inc_ai "$include_ai" \
+            --argjson sp "$socks_port" --argjson hp "$http_port" --argjson tp "$test_port"
     fi
 
     print_info "正在下载/更新本地分流规则集 (.srs)..."
@@ -1297,7 +1436,9 @@ setup_and_enable_warp() {
         print_warn "已保留连通配置，当前机房 WARP 入口暂未找到更干净出口，后台每小时会自动继续优选。"
     fi
 
+    systemctl enable warp-unlock.service >/dev/null 2>&1
     install_warp_timer
+    release_op_lock
     print_ok "已开启每小时自动检测送中与自愈服务 (warp-unlock-checker.timer)。"
     show_status
 }
@@ -1326,13 +1467,42 @@ refresh_warp_ip() {
         print_warn "请先安装并开启 WARP 解锁。"
         return 1
     fi
+    acquire_op_lock || return 1
+    detect_vps_stack 1
     print_info "正在刷新 WARP 出口 IP 并检测 Gemini / Google 归属..."
     if select_best_warp_config 1; then
         print_ok "WARP 出口刷新成功！"
     else
         print_warn "暂未轮换到更优出口，已保持当前可用连接。"
     fi
+    release_op_lock
     show_status
+}
+
+show_logs() {
+    print_sep
+    echo -e "${CYAN}WARP 运行日志与定时巡检状态${PLAIN}"
+    print_sep
+    echo -e "${YELLOW}[1] 服务状态 (warp-unlock.service):${PLAIN}"
+    systemctl status warp-unlock.service --no-pager -n 5 2>/dev/null || echo "  服务未安装"
+    echo ""
+    echo -e "${YELLOW}[2] 每小时巡检定时器 (warp-unlock-checker.timer):${PLAIN}"
+    systemctl list-timers warp-unlock-checker.timer --no-pager 2>/dev/null || echo "  定时器未启用"
+    echo ""
+    echo -e "${YELLOW}[3] 最近巡检记录 ($LOG_FILE):${PLAIN}"
+    if [[ -s "$LOG_FILE" ]]; then
+        tail -n 20 "$LOG_FILE"
+    else
+        echo "  (暂无巡检记录，每小时定时器运行后自动写入)"
+    fi
+    echo ""
+    echo -e "${YELLOW}[4] Sing-box 最近错误日志 ($SB_LOG):${PLAIN}"
+    if [[ -s "$SB_LOG" ]]; then
+        tail -n 20 "$SB_LOG"
+    else
+        echo "  (无错误记录)"
+    fi
+    print_sep
 }
 
 show_status() {
@@ -1397,6 +1567,14 @@ auto_check_warp() {
         fi
     fi
 
+    if [[ -f "$SB_LOG" ]]; then
+        local sb_sz
+        sb_sz=$(stat -c%s "$SB_LOG" 2>/dev/null || wc -c < "$SB_LOG" 2>/dev/null || echo 0)
+        if [[ $sb_sz -gt 10485760 ]]; then
+            truncate -s 0 "$SB_LOG" 2>/dev/null || true
+        fi
+    fi
+
     local inc_ai
     inc_ai=$(jq -r '.include_ai // false' "$WARP_CONF" 2>/dev/null)
     download_warp_rulesets "$inc_ai" >/dev/null 2>&1 || true
@@ -1421,6 +1599,7 @@ auto_check_warp() {
 }
 
 uninstall_all() {
+    acquire_op_lock || return 1
     print_info "正在彻底卸载 warp-google-unlock 并恢复纯净网络..."
     remove_warp_timer
     systemctl stop warp-unlock.service >/dev/null 2>&1 || true
@@ -1429,6 +1608,7 @@ uninstall_all() {
     systemctl daemon-reload >/dev/null 2>&1 || true
 
     cleanup_legacy_warp
+    release_op_lock
     rm -rf "$INSTALL_DIR" "$CONF_DIR" "$BIN_LINK" "$LOCK_FILE"
     print_ok "已彻底卸载并恢复纯净原生网络！(快捷命令 warp-google 也已移除)"
 }
@@ -1442,12 +1622,13 @@ show_menu() {
         echo -e " ${GREEN}3.${PLAIN} 立即检测原生出口与当前 WARP 解锁状态"
         echo -e " ${GREEN}4.${PLAIN} 手动刷新 WARP 出口 IP (双栈优选 + 自动避开送中)"
         echo -e " ${GREEN}5.${PLAIN} 开启 / 关闭 每小时自动检测送中与自愈"
-        echo -e " ${RED}6.${PLAIN} 彻底卸载并恢复原生网络"
+        echo -e " ${GREEN}6.${PLAIN} 查看运行日志与巡检状态"
+        echo -e " ${RED}7.${PLAIN} 彻底卸载并恢复原生网络"
         echo -e " ${GREEN}0.${PLAIN} 退出"
         print_sep
 
         local choice
-        if ! read -p "请输入选项 [0-6, 默认 1]: " choice; then
+        if ! read -p "请输入选项 [0-7, 默认 1]: " choice; then
             exit 0
         fi
         choice=${choice:-1}
@@ -1482,6 +1663,10 @@ show_menu() {
                 read -p "按回车键继续..."
                 ;;
             6)
+                show_logs
+                read -p "按回车键继续..."
+                ;;
+            7)
                 read -p "确定要彻底卸载 warp-google-unlock 吗？[y/N]: " c_ans
                 if [[ "$c_ans" == "y" || "$c_ans" == "Y" ]]; then
                     uninstall_all
@@ -1520,6 +1705,9 @@ case "${1:-}" in
         ;;
     check)
         check_warp_health 0
+        ;;
+    logs)
+        show_logs
         ;;
     uninstall)
         uninstall_all
