@@ -1,86 +1,67 @@
-# 🚀 VPS 系统级 WARP 智能动态解锁与防送中脚本
+# 🚀 VPS 独立版 WARP Google / Gemini / Antigravity 智能解锁脚本
 
 [![Platform](https://img.shields.io/badge/platform-Debian%20%7C%20Ubuntu%20%7C%20CentOS-orange.svg)]()
 [![Cloudflare WARP](https://img.shields.io/badge/Cloudflare-WARP-f38020.svg)]()
 
-专为 Linux VPS 打造的**系统底层智能动态分流解锁方案**。针对 Google 全家桶、Google Play 商店、谷歌学术、YouTube Premium 以及主流 AI 服务（Gemini / ChatGPT / Claude）实现**精准定向分流**。
+基于 **Sing-box 用户态 WireGuard + Split DNS + 本地 `.srs` 规则集** 打造的独立版 Google / AI 解锁工具，彻底替代旧版 `dnsmasq + ipset + iptables` 方案，解决重启断网、DNS 锁死、双栈串台以及 `policies.google.com` 隐性送中问题。
 
-非目标流量（如 x.com、GitHub、普通外网访问等）**100% 走 VPS 原生网络**，既完美解除限制，又保持原生速度与低延迟！
-
----
-
-## 🌟 核心特色与技术优势
-
-- 🧠 **智能送中检测**：运行即自动调用 Google 搜索底层与 YouTube 官方区域接口探测，未送中自动提示免装，拒绝盲目折腾。
-- 🎯 **全自动动态嗅探**：采用 Dnsmasq + Ipset + Fwmark 策略路由，只要访问指定域名或其任意子域名，自动实时入库并走 WARP 出口。
-- 🛡️ **全球骨干网段兜底**：预置 Google 全球核心 CIDR 骨干网段，即使 DNS 解析发生波动，也能实现零延迟防遗漏。
-- 🌍 **智能避俄防送**：内置智能区域嗅探，自动检测并规避分配到俄罗斯 (RU) 或中国 (CN) 的受限出口，确保分配纯净可用节点。
-- 🔒 **防覆写 DNS 保护**：自动清理并接管 DNS，锁定属性防止系统重启或机房 DHCP 强行覆盖导致失联或断网。
-- ⚡ **零配置小白体验**：系统全局生效，不论您使用 Xray、Sing-box、V2Ray 还是自建协议，各节点**无需修改任何路由规则**，即装即用。
-- 🧹 **一键彻底清零卸载**：提供无残留卸载功能，循环清理所有策略路由、网卡、防火墙表及守护服务，秒级恢复纯净原生系统。
+仅对 **Google 全家桶、Play 商店、YouTube、Gemini、Antigravity（可选 ChatGPT / Claude）** 定向走 WARP 出口，其余流量 100% 走 VPS 原生直连。
 
 ---
 
-## 📥 一键安装与管理命令
+## 🌟 核心优势（新版架构）
 
-在您的 Linux VPS（Debian / Ubuntu / CentOS / AlmaLinux / Rocky）终端中以 `root` 用户运行：
+- **绝不破坏原生网络与 DNS**：不修改 `/etc/resolv.conf`，不强占 53 端口，不写 `iptables/ipset` 死规则；与 `3x-ui`、`x-ui`、`Xray`、`Sing-box`、`Hysteria2` 及其他面板**完全隔离共存**。
+- **双模式自由切换**：
+  1. **TUN 透明分流模式（默认）**：创建独立 `warp-tun` 网卡，本机现有代理面板无需任何路由改动即可自动解锁；
+  2. **SOCKS5 / HTTP 本地代理模式**：仅监听 `127.0.0.1:40000` (SOCKS5) 与 `127.0.0.1:40001` (HTTP)，适合 OpenVZ 无 TUN 环境或面板指定出站对接。
+- **高精度防送中检测（对齐 Gemini `1060` 判定）**：
+  - 同时校验 `policies.google.com/terms`（`Vcenbf` 与 `Country version`）、YouTube `countryCode`、`gemini.google.com/app` 与 `antigravity.google`，彻底拦截“YouTube 报正常但 Google 政策引擎已送中”的假正常 IP。
+- **双栈联合探测选路（兼容 `antigravity.google`）**：
+  - 自动探测 IPv4 与 IPv6 出口纯净度：两者均干净时自动锁定 `prefer_ipv6`（兼顾纯净 IPv6 主出口与纯 IPv4 域名 `antigravity.google`）；若 IPv4 送中则自动寻优或回退严格单栈，彻底杜绝双栈混流导致 Gemini 间歇性报错。
+- **自动拦截 QUIC (UDP 443)**：强制浏览器访问 Google / Gemini 时毫秒级回退到稳定 TCP HTTP/2，避免 WireGuard 环境下浏览器转圈卡死。
+- **每小时无人值守巡检自愈**：内置 `warp-unlock-checker.timer`，检测到送中或隧道异常后二次防抖复测，自动切栈、轮换 Endpoint 或重注册新凭证。
+- **自动清理旧版残留**：首次运行会自动清理早期旧脚本遗留的 `warp0`、`dnsmasq`、`ipset`、`iptables 51820` 及 `/etc/resolv.conf` 写保护锁。
+
+---
+
+## 📥 一键安装与使用
+
+在 Linux VPS（Debian / Ubuntu / CentOS / AlmaLinux / Rocky）中以 `root` 运行：
 
 ```bash
 bash <(curl -sL https://raw.githubusercontent.com/vps8899/warp-google-unlock/main/warp-google.sh)
 ```
 
-> **提示**：脚本自带交互式控制台，支持：
-> 1. `智能运行`（自动清理旧版 + 精准检测送中 + 智能安装）
-> 2. `强制安装 / 修复`
-> 3. `测试当前解锁与归属状态`
-> 4. `彻底卸载恢复原生网络`
-> 5. `智能刷新 WARP 出口 IP`（自动避开受限地区，刷美区）
+安装后可在任意终端直接输入快捷命令重新打开管理面板：
+
+```bash
+warp-google
+```
+
+### 常用子命令
+```bash
+warp-google status    # 查看当前分流模式、出口 IP 与地区状态
+warp-google check     # 立即检测 Google 识别地区与 Gemini 可用性
+warp-google refresh   # 手动刷新 WARP 出口 IP
+warp-google uninstall # 彻底卸载并恢复纯净网络
+```
 
 ---
 
-## 📋 完整解锁域名与服务矩阵
+## 🔌 面板对接说明（仅模式 2 需要，模式 1 免配置）
 
-系统支持**根域名全自动泛解析**，凡是以对应根域名结尾的**所有前缀子域名自动全部覆盖**：
+如果您选择 **模式 2（本地代理模式）**，脚本会在本地开启：
+- **SOCKS5**：`127.0.0.1:40000`
+- **HTTP**：`127.0.0.1:40001`
 
-| 业务矩阵 | 覆盖范围与关键说明 | 包含的根域名（所有二级/多级子域名全自动生效） |
-| :--- | :--- | :--- |
-| **Google 搜索与核心基础** | 搜索主站、亚太防跳转域名、API 总线、CDN 资源库、骨干节点 | `google.com`<br>`googleapis.com`<br>`googleusercontent.com`<br>`gstatic.com`<br>`1e100.net`<br>`google.co.jp`<br>`google.com.hk`<br>`google.com.tw`<br>`google.cn`<br>`goo.gl`<br>`google.dev`<br>`web.dev`<br>`chrome.com`<br>`google-analytics.com`<br>`googletagmanager.com` |
-| **Google 学术** | 谷歌文献检索、引用文献库 | 由 `google.com` / `google.com.hk` 全自动泛解析完美覆盖 |
-| **Google Play 商店生态** | 商店主页、应用与游戏安装包下载 CDN、图标图片资源、Android 底层组件 | `android.com`<br>`googleplay.com`<br>`gvt1.com` *(核心APK下载CDN)*<br>`gvt2.com`<br>`gvt3.com`<br>`ggpht.com` *(高清图标截图)*<br>`app-measurement.com` |
-| **YouTube 影音全系列** | 官网主页、短链接、视频与音频流切片 CDN、缩略图服务器（解决送中与后台播放限制） | `youtube.com`<br>`youtu.be`<br>`yt.be`<br>`googlevideo.com` *(核心视频流服务器)*<br>`ytimg.com` |
-| **Google AI 矩阵** | Gemini AI 对话、开发者模型平台、DeepMind、笔记本等全新 AI 工具 | `gemini.google.com`<br>`antigravity.google`<br>`aistudio.google.com`<br>`bard.google.com`<br>`notebooklm.google`<br>`generativeai.google`<br>`deepmind.com`<br>`deepmind.google` |
-| **AI 对话全家桶** | ChatGPT、Claude 官网与登录认证、API 数据传输、图片文件交互 | `chatgpt.com`<br>`openai.com`<br>`oaistatic.com`<br>`oaiusercontent.com`<br>`auth0.openai.com`<br>`claude.ai`<br>`anthropic.com` |
+在 `3x-ui` / `Xray` / `Sing-box` 面板中添加一个 `socks` 出站指向 `127.0.0.1:40000`，并将 Google / AI 域名路由到该出站即可（甚至直接作为默认出站也行——Sing-box 内部已做好分流，非 Google/AI 流量依然自动走 VPS 原生直连）。
 
 ---
 
-## 🔍 日常状态与流量检测方法
+## 📋 默认分流范围
 
-如需验证分流是否真正生效、流量是否确实走 WARP，可使用以下检测命令：
-
-### 1. 验证防火墙分流命中（实时计数）
-```bash
-iptables -t mangle -L OUTPUT -v -n | grep warp_unlock
-```
-- **解读**：输出前两列为 `pkts`（命中包数）和 `bytes`（流量大小）。当您访问 Google 或 AI 时，该数字持续递增，证明流量被精准捕获并引流。
-
-### 2. 检查 WireGuard 隧道回包状态
-```bash
-wg show warp0
-```
-- **解读**：重点观察 `transfer: xx KiB received, xx KiB sent`。只要 `received` 大于 0 且有持续增长，证明隧道双向互通、回包完全正常。
-
-### 3. 查看原生公网出口 IP（验证未分流网站走直连）
-```bash
-curl -4 -s ip.sb
-```
-- **解读**：返回 VPS 本机原生公网 IP，证明普通外网流量依然保持原生极速直连。
-
----
-
-## 🛠️ 常见问题解答 (FAQ)
-
-### Q: 为什么某些网站打开提示验证码或显示受限？
-- 部分机房 IP 若曾被分配到俄罗斯或受限节点可能触发验证。直接在脚本菜单中选择选项 **`[5] 智能刷新 WARP 出口 IP`**，脚本将自动轮换直至锁定干净可用的非受限出口。
-
-### Q: 卸载后系统是否会残留垃圾规则？
-- 不会。在脚本菜单中选择选项 **`[4] 彻底卸载恢复原生网络`**，脚本将循环清理所有 mangle / nat / filter 表规则、注销路由表 51820、销毁 ipset 集合并恢复官方标准 DNS。
+- **Google 核心与 Play 商店**：`google.com`、`googleapis.com`、`gstatic.com`、`googleusercontent.com`、`gvt1~3.com`、`ggpht.com`、`xn--ngstr-lra8j.com`、`android.com`、`googleplay.com` 等（结合 `geosite-google.srs` 全量规则集）
+- **YouTube**：`youtube.com`、`youtu.be`、`ytimg.com`、`googlevideo.com`
+- **Google AI 矩阵**：`gemini.google.com`、`aistudio.google.com`、`ai.google.dev`、`generativelanguage.googleapis.com`、`notebooklm.google.com`、`deepmind.com`、`deepmind.google`、`antigravity.google`、`antigravity.dev`（结合 `geosite-google-gemini.srs`）
+- **可选扩展**：安装时可交互选择是否一并接管 `OpenAI / ChatGPT` 与 `Claude`。
